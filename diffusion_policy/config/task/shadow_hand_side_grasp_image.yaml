@@ -1,0 +1,25 @@
+name: shadow_hand_side_grasp_image
+
+image_shape: &image_shape [3, 128, 128]
+shape_meta: &shape_meta
+  obs:
+    img_fixed:
+      shape: *image_shape
+      type: rgb
+    state:
+      shape: [34]
+      type: low_dim
+  action:
+    shape: [26]
+
+env_runner:
+  _target_: diffusion_policy.env_runner.noop_image_runner.NoOpImageRunner
+
+dataset:
+  _target_: diffusion_policy.dataset.shadow_hand_image_dataset.ShadowHandImageDataset
+  zarr_path: /workspace/forge/data/side_grasp_demos/replay_buffer.zarr
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  seed: 42
+  val_ratio: 0.02

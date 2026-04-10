@@ -9,6 +9,9 @@ import sys
 sys.stdout = open(sys.stdout.fileno(), mode='w', buffering=1)
 sys.stderr = open(sys.stderr.fileno(), mode='w', buffering=1)
 
+import torch.multiprocessing
+torch.multiprocessing.set_sharing_strategy('file_system')
+
 import hydra
 from omegaconf import OmegaConf
 import pathlib

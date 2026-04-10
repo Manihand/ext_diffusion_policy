@@ -19,6 +19,8 @@ import wandb
 import tqdm
 import numpy as np
 import shutil
+import threading
+import queue
 from diffusion_policy.workspace.base_workspace import BaseWorkspace
 from diffusion_policy.policy.diffusion_unet_image_policy import DiffusionUnetImagePolicy
 from diffusion_policy.dataset.base_dataset import BaseImageDataset
@@ -30,6 +32,44 @@ from diffusion_policy.model.diffusion.ema_model import EMAModel
 from diffusion_policy.model.common.lr_scheduler import get_scheduler
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+
+class _CUDAPrefetcher:
+    """Prefetch batches to GPU in a background thread."""
+    def __init__(self, dataloader, device):
+        self.dataloader = dataloader
+        self.device = device
+        self._queue = queue.Queue(maxsize=2)
+        self._iter = None
+        self._thread = None
+
+    def __len__(self):
+        return len(self.dataloader)
+
+    def __iter__(self):
+        self._iter = iter(self.dataloader)
+        self._queue = queue.Queue(maxsize=2)
+        self._thread = threading.Thread(target=self._fill, daemon=True)
+        self._thread.start()
+        return self
+
+    def _fill(self):
+        try:
+            for batch in self._iter:
+                batch = dict_apply(batch, lambda x: x.to(self.device, non_blocking=True))
+                self._queue.put(batch)
+        except Exception as e:
+            self._queue.put(e)
+        self._queue.put(None)
+
+    def __next__(self):
+        item = self._queue.get()
+        if item is None:
+            raise StopIteration
+        if isinstance(item, Exception):
+            raise item
+        return item
+
 
 class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
     include_keys = ['global_step', 'epoch']
@@ -138,6 +178,10 @@ class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
         # save batch for sampling
         train_sampling_batch = None
 
+        # wrap dataloaders with threaded prefetcher
+        train_prefetcher = _CUDAPrefetcher(train_dataloader, device)
+        val_prefetcher = _CUDAPrefetcher(val_dataloader, device)
+
         if cfg.training.debug:
             cfg.training.num_epochs = 2
             cfg.training.max_train_steps = 3
@@ -158,11 +202,10 @@ class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
                     self.model.obs_encoder.requires_grad_(False)
 
                 train_losses = list()
-                with tqdm.tqdm(train_dataloader, desc=f"Training epoch {self.epoch}", 
+                with tqdm.tqdm(train_prefetcher, desc=f"Training epoch {self.epoch}",
                         leave=False, mininterval=cfg.training.tqdm_interval_sec) as tepoch:
                     for batch_idx, batch in enumerate(tepoch):
-                        # device transfer
-                        batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
+                        # batch already on device via prefetcher
                         if train_sampling_batch is None:
                             train_sampling_batch = batch
 
@@ -224,10 +267,10 @@ class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
                 if (self.epoch % cfg.training.val_every) == 0:
                     with torch.no_grad():
                         val_losses = list()
-                        with tqdm.tqdm(val_dataloader, desc=f"Validation epoch {self.epoch}", 
+                        with tqdm.tqdm(val_prefetcher, desc=f"Validation epoch {self.epoch}",
                                 leave=False, mininterval=cfg.training.tqdm_interval_sec) as tepoch:
                             for batch_idx, batch in enumerate(tepoch):
-                                batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
+                                # batch already on device via prefetcher
                                 loss = self.model.compute_loss(batch)
                                 val_losses.append(loss)
                                 if (cfg.training.max_val_steps is not None) \
